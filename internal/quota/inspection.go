@@ -324,7 +324,7 @@ func inspectionQuotaLimitReached(identity entities.UsageIdentity, task *RefreshT
 	switch inspectionQuotaProvider(identity, task) {
 	case "codex":
 		return codexInspectionLimitReached(rows)
-	case "claude", "meta", openCodeGoProviderID:
+	case "claude", "meta", openCodeGoProviderID, commandCodeProviderID:
 		return usedPercentInspectionLimitReached(rows)
 	case "gemini-cli":
 		return geminiCLIInspectionLimitReached(rows)
@@ -349,7 +349,7 @@ func inspectionQuotaProvider(identity entities.UsageIdentity, task *RefreshTaskR
 	for _, value := range []string{taskType, identity.Type} {
 		normalized := strings.ToLower(strings.TrimSpace(value))
 		switch normalized {
-		case "antigravity", "codex", "gemini-cli", "claude", "kimi", "kimi-ai", "kimi.ai", "kimi.com", "meta", openCodeGoProviderID, "xai":
+		case "antigravity", "codex", "gemini-cli", "claude", "kimi", "kimi-ai", "kimi.ai", "kimi.com", "meta", openCodeGoProviderID, commandCodeProviderID, "xai":
 			return normalized
 		}
 	}

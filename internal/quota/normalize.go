@@ -66,7 +66,7 @@ func NormalizeQuotaRows(output ProviderOutput) []QuotaRow {
 			return nil
 		}
 		return normalizeMetaQuotaRows(*result)
-	case openCodeGoQuotaRows:
+	case pluginQuotaRows:
 		return result
 	case XAIResult:
 		return normalizeXAIQuotaRows(result)

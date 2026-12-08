@@ -17,8 +17,15 @@ import (
 	"cpa-usage-keeper/internal/timeutil"
 )
 
-func TestOpenCodeGoRefreshUsesCPAPluginQuota(t *testing.T) {
-	const authIndex = "opencode-go-account"
+func TestRefreshUsesCPAPluginQuota(t *testing.T) {
+	for _, provider := range []string{"opencode-go", "commandcode"} {
+		t.Run(provider, func(t *testing.T) { checkPluginQuotaRefresh(t, provider) })
+	}
+}
+
+func checkPluginQuotaRefresh(t *testing.T, provider string) {
+	t.Helper()
+	authIndex := provider + "-account"
 	const resetAt = "2024-03-31T12:00:00Z"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/v0/management/quota/fetch" || r.Header.Get("Authorization") != "Bearer management-key" {
@@ -40,7 +47,7 @@ func TestOpenCodeGoRefreshUsesCPAPluginQuota(t *testing.T) {
 
 	db := openQuotaTestDB(t)
 	seedUsageIdentity(t, db, entities.UsageIdentity{
-		Identity: authIndex, Provider: "opencode-go", Type: "opencode-go", AuthType: entities.UsageIdentityAuthTypeCredential,
+		Identity: authIndex, Provider: provider, Type: provider, AuthType: entities.UsageIdentityAuthTypeCredential,
 	})
 	for _, event := range []struct {
 		auth, timestamp string

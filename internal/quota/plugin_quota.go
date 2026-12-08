@@ -4,23 +4,28 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"cpa-usage-keeper/internal/cpa/dto/response"
 )
 
-const openCodeGoProviderID = "opencode-go"
+const (
+	openCodeGoProviderID  = "opencode-go"
+	commandCodeProviderID = "commandcode"
+)
 
 type pluginQuotaReader interface {
 	FetchPluginQuota(context.Context, string) (response.PluginQuota, int, error)
 }
 
-type openCodeGoProvider struct {
-	caller ManagementClient
+type pluginQuotaProvider struct {
+	caller   ManagementClient
+	provider string
 }
 
-type openCodeGoQuotaRows []QuotaRow
+type pluginQuotaRows []QuotaRow
 
-func (p openCodeGoProvider) Check(ctx context.Context, input ProviderInput) (ProviderOutput, error) {
+func (p pluginQuotaProvider) Check(ctx context.Context, input ProviderInput) (ProviderOutput, error) {
 	reader, ok := p.caller.(pluginQuotaReader)
 	if !ok {
 		return ProviderOutput{}, fmt.Errorf("CPA plugin quota reader is unavailable")
@@ -41,7 +46,8 @@ func (p openCodeGoProvider) Check(ctx context.Context, input ProviderInput) (Pro
 			}
 		}
 	}
-	rows := make(openCodeGoQuotaRows, 0, 3)
+	keyPrefix := strings.ReplaceAll(p.provider, "-", "_")
+	rows := make(pluginQuotaRows, 0, 3)
 	for _, window := range []struct {
 		name, label string
 		period      QuotaWindow
@@ -55,7 +61,7 @@ func (p openCodeGoProvider) Check(ctx context.Context, input ProviderInput) (Pro
 			continue
 		}
 		rows = append(rows, QuotaRow{
-			Key:         "opencode_go." + window.name,
+			Key:         keyPrefix + "." + window.name,
 			Label:       window.label,
 			Scope:       "window",
 			UsedPercent: floatPtr((1 - *bucket.RemainingFraction) * 100),
@@ -64,7 +70,7 @@ func (p openCodeGoProvider) Check(ctx context.Context, input ProviderInput) (Pro
 		})
 	}
 	if len(rows) == 0 {
-		return ProviderOutput{}, fmt.Errorf("OpenCode Go quota returned no usable windows")
+		return ProviderOutput{}, fmt.Errorf("%s quota returned no usable windows", p.provider)
 	}
-	return ProviderOutput{Provider: openCodeGoProviderID, Result: rows}, nil
+	return ProviderOutput{Provider: p.provider, Result: rows}, nil
 }
