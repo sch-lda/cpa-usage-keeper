@@ -3,10 +3,12 @@ name: Release
 on:
   push:
     tags:
-      # 上游发版线：v0.x / v1.x / v2.0.x–v2.2.x。fork 版本（如 v2.2.4）走 dev-binaries.yml，不进这里。
+      # 上游发版线，只到已有上游版本 v2.2.3。fork 版本（v2.2.4 起）走 dev-binaries.yml，不进这里。
+      # GitHub filter 中 [0-1] 只匹配一位、+ 是前一字符重复一次以上，所以 v2.2.[0-3] 只覆盖到 v2.2.3。
       - 'v0.[0-9]+.[0-9]+'
       - 'v1.[0-9]+.[0-9]+'
-      - 'v2.[0-2].[0-9]+'
+      - 'v2.[0-1].[0-9]+'
+      - 'v2.2.[0-3]'
 
 permissions:
   contents: read

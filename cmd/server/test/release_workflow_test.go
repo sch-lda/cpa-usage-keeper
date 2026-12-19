@@ -104,7 +104,7 @@ func TestReleasePublishersWaitForOneFullCI(t *testing.T) {
 		t.Fatal(err)
 	}
 	// fork: upstream release line only; fork versions (v2.2.4+) go through dev-binaries.yml.
-	wantTags := []string{`v0.[0-9]+.[0-9]+`, `v1.[0-9]+.[0-9]+`, `v2.[0-2].[0-9]+`}
+	wantTags := []string{`v0.[0-9]+.[0-9]+`, `v1.[0-9]+.[0-9]+`, `v2.[0-1].[0-9]+`, `v2.2.[0-3]`}
 	if len(push.Branches) != 0 || len(push.Tags) != len(wantTags) {
 		t.Fatalf("release must only trigger for upstream version tags %v: %+v", wantTags, push)
 	}
