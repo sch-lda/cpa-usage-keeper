@@ -22,6 +22,11 @@ type codexQuotaEfficiencyCyclePeriod struct {
 	current bool
 }
 
+// 历史列表与订阅估值都使用相邻周期裁剪后的结束时间，刚好结束于下界的周期仍保留。
+func (p codexQuotaEfficiencyCyclePeriod) inHistory(rangeStart, now time.Time) bool {
+	return p.start.Before(p.end) && !p.end.Before(rangeStart) && (p.current || !p.end.After(now))
+}
+
 // codexQuotaEfficiencySegmentRow 保留百分比摘要、下降区间及持久化统计所需的字段。
 type codexQuotaEfficiencySegmentRow struct {
 	ID                             int64
@@ -58,7 +63,12 @@ type codexQuotaEfficiencyUsageEventRow struct {
 	CostAvailable       bool
 }
 
-// BuildCodexQuotaEfficiencyHistory 将额度历史与已存 UsageEvent 费用按真实周期和下降区间关联，不改写历史表。
+// QuotaHistoryRangeStart 保持额度历史、订阅分析与可回填范围一致，按项目时区回溯 90 个自然日。
+func QuotaHistoryRangeStart(now time.Time) time.Time {
+	return usageEventsArchiveCutoff(now)
+}
+
+// BuildCodexQuotaEfficiencyHistory 按真实周期和下降区间读取已存汇总。
 func BuildCodexQuotaEfficiencyHistory(ctx context.Context, db *gorm.DB, query repositorydto.CodexQuotaEfficiencyQuery) (repositorydto.CodexQuotaEfficiencyHistory, error) {
 	// 先构造空响应，使“账号暂时没有历史”仍返回稳定的时间口径。
 	result := repositorydto.CodexQuotaEfficiencyHistory{GeneratedAt: query.Now, RangeStart: query.RangeStart}
@@ -68,13 +78,13 @@ func BuildCodexQuotaEfficiencyHistory(ctx context.Context, db *gorm.DB, query re
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// auth_index 必须精确限定 UsageEvent；空值会退化成跨账号全表扫描，因此直接拒绝。
+	// 按稳定凭证标识限定周期归属，拒绝跨账号查询。
 	query.AuthIndex = strings.TrimSpace(query.AuthIndex)
 	query.Provider = strings.ToLower(strings.TrimSpace(query.Provider))
 	if query.Provider == "" {
 		query.Provider = "codex"
 	}
-	if _, ok := repositorydto.QuotaWindowKey(query.Provider, "primary"); !ok {
+	if _, ok := repositorydto.LookupQuotaHistoryProvider(query.Provider); !ok {
 		return result, fmt.Errorf("unsupported quota history provider %q", query.Provider)
 	}
 	if query.AuthIndex == "" {
@@ -134,10 +144,7 @@ func BuildCodexQuotaEfficiencyHistory(ctx context.Context, db *gorm.DB, query re
 	cycleIDs := make([]int64, 0, len(selectedCycles))
 	for _, cycle := range selectedCycles {
 		period := periods[cycle.ID]
-		if !period.start.Before(period.end) || period.end.Before(query.RangeStart) {
-			continue
-		}
-		if !period.current && period.end.After(query.Now) {
+		if !period.inHistory(query.RangeStart, query.Now) {
 			continue
 		}
 		returnedCycles = append(returnedCycles, cycle)
@@ -186,6 +193,7 @@ func BuildCodexQuotaEfficiencyHistory(ctx context.Context, db *gorm.DB, query re
 		firstPercent, lastPercent, observationCount := quotaCyclePercentSummary(segmentsByCycle[cycle.ID])
 		record := repositorydto.CodexQuotaEfficiencyCycle{
 			ID:                    cycle.ID,
+			SubscriptionPlan:      quotaCyclePlan(cycle),
 			Status:                status,
 			WindowSeconds:         cycle.WindowSeconds,
 			WindowStartedAt:       cycle.WindowStartedAt,
@@ -227,17 +235,6 @@ func BuildCodexQuotaEfficiencyHistory(ctx context.Context, db *gorm.DB, query re
 	return result, nil
 }
 
-func codexWindowRoleFromQuotaKey(quotaKey string) (string, bool) {
-	switch quotaKey {
-	case codexPrimaryQuotaKey:
-		return string(entities.CodexQuotaWindowRolePrimary), true
-	case codexSecondaryQuotaKey:
-		return string(entities.CodexQuotaWindowRoleSecondary), true
-	default:
-		return "", false
-	}
-}
-
 func codexQuotaEfficiencyWindowKind(windowSeconds int64) *string {
 	var kind string
 	switch windowSeconds {
@@ -266,37 +263,43 @@ func quotaCyclePercentSummary(segments []codexQuotaEfficiencySegmentRow) (*int, 
 	return &first, &last, observationCount
 }
 
-func buildCodexQuotaEfficiencyWindows(cycles []entities.QuotaCycle, now time.Time) []repositorydto.CodexQuotaEfficiencyWindow {
-	return buildQuotaEfficiencyWindows(cycles, "codex", now)
-}
-
 func buildQuotaEfficiencyWindows(cycles []entities.QuotaCycle, provider string, now time.Time) []repositorydto.CodexQuotaEfficiencyWindow {
 	// 上游角色是稳定窗口身份；每个角色只保留最近一次观察到的周期长度作为选择器标题。
-	latestCycleByRole := make(map[string]entities.QuotaCycle, 2)
+	latestCycleByRole := make(map[string]entities.QuotaCycle)
+	specByRole := make(map[string]repositorydto.QuotaWindowSpec)
 	for _, cycle := range cycles {
-		role, ok := repositorydto.QuotaWindowRole(provider, cycle.QuotaKey)
+		spec, ok := repositorydto.QuotaWindowSpecByKey(provider, cycle.QuotaKey)
 		if !ok {
 			continue
 		}
-		latest, found := latestCycleByRole[role]
+		latest, found := latestCycleByRole[spec.WindowRole]
 		if !found || cycle.LastObservedAt.After(latest.LastObservedAt) || (cycle.LastObservedAt.Equal(latest.LastObservedAt) && cycle.ID > latest.ID) {
-			latestCycleByRole[role] = cycle
+			latestCycleByRole[spec.WindowRole] = cycle
+			specByRole[spec.WindowRole] = spec
 		}
 	}
 	windows := make([]repositorydto.CodexQuotaEfficiencyWindow, 0, len(latestCycleByRole))
 	for role, cycle := range latestCycleByRole {
+		spec := specByRole[role]
 		// 历史入口只由该角色是否还有记录决定，删除或上游角色变化不能隐藏另一份历史。
 		windows = append(windows, repositorydto.CodexQuotaEfficiencyWindow{
 			WindowRole:      role,
+			GroupKey:        spec.GroupKey,
+			GroupLabel:      spec.GroupLabel,
 			WindowKind:      codexQuotaEfficiencyWindowKind(cycle.WindowSeconds),
 			WindowSeconds:   cycle.WindowSeconds,
 			HasCurrentCycle: !now.Before(cycle.WindowStartedAt) && now.Before(cycle.ResetAt),
 			LastObservedAt:  cycle.LastObservedAt,
 		})
 	}
-	// 确定性顺序让前端键盘切换稳定：Primary 固定优先，Secondary 固定随后。
+	// 按规格声明的 Order 升序确定性排列，同次刷新时间相同时优先选中排在最前的窗口。
 	sort.Slice(windows, func(left, right int) bool {
-		return windows[left].WindowRole == string(entities.CodexQuotaWindowRolePrimary) && windows[right].WindowRole != string(entities.CodexQuotaWindowRolePrimary)
+		leftSpec := specByRole[windows[left].WindowRole]
+		rightSpec := specByRole[windows[right].WindowRole]
+		if leftSpec.Order != rightSpec.Order {
+			return leftSpec.Order < rightSpec.Order
+		}
+		return windows[left].WindowRole < windows[right].WindowRole
 	})
 	return windows
 }

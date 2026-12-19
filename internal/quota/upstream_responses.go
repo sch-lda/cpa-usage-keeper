@@ -10,6 +10,7 @@ import (
 
 	"cpa-usage-keeper/internal/cpa/dto/apicall"
 	"cpa-usage-keeper/internal/cpa/dto/credentials"
+	"cpa-usage-keeper/internal/cpa/dto/pluginquota"
 	"cpa-usage-keeper/internal/cpa/dto/response"
 )
 
@@ -80,6 +81,19 @@ func (c upstreamResponseRecordingCaller) CallManagementAPI(ctx context.Context, 
 	return response, err
 }
 
+func (c upstreamResponseRecordingCaller) FetchPluginQuota(ctx context.Context, provider, authIndex string) (*pluginquota.Response, error) {
+	client, ok := c.ManagementClient.(pluginQuotaClient)
+	if !ok {
+		return nil, ErrUnsupportedType
+	}
+	response, err := client.FetchPluginQuota(ctx, provider, authIndex)
+	if response != nil && response.StatusCode != 0 {
+		// 记录管理接口路径与响应，不把 CPA 请求头或认证信息带入排障数据。
+		upstreamResponseCollectorFromContext(ctx).record(apicall.Request{Method: "POST", URL: response.Path}, &apicall.Response{StatusCode: response.StatusCode, Body: response.Body})
+	}
+	return response, err
+}
+
 func (c upstreamResponseRecordingCaller) FetchKimiCredentialMetadata(ctx context.Context, name string) (*credentials.KimiCredentialMetadata, error) {
 	reader, ok := c.ManagementClient.(kimiCredentialReader)
 	if !ok {
@@ -98,12 +112,12 @@ func (c upstreamResponseRecordingCaller) FetchMetaDCAToken(ctx context.Context, 
 	return reader.FetchMetaDCAToken(ctx, name)
 }
 
-func (c upstreamResponseRecordingCaller) FetchPluginQuota(ctx context.Context, authIndex string) (response.PluginQuota, int, error) {
-	reader, ok := c.ManagementClient.(pluginQuotaReader)
+func (c upstreamResponseRecordingCaller) FetchWindowPluginQuota(ctx context.Context, authIndex string) (response.PluginQuota, int, error) {
+	reader, ok := c.ManagementClient.(windowPluginQuotaReader)
 	if !ok {
 		return response.PluginQuota{}, 0, fmt.Errorf("CPA plugin quota reader is unavailable")
 	}
-	return reader.FetchPluginQuota(ctx, authIndex)
+	return reader.FetchWindowPluginQuota(ctx, authIndex)
 }
 
 func hasUpstreamResponse(response *apicall.Response) bool {

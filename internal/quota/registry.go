@@ -18,8 +18,13 @@ func NewDefaultProviderRegistry(caller ManagementClient, configs ProviderConfigs
 		"kimi.ai":             kimi,
 		"kimi.com":            kimi,
 		"meta":                NewMetaProvider(caller),
-		openCodeGoProviderID:  pluginQuotaProvider{caller: caller, provider: openCodeGoProviderID},
-		commandCodeProviderID: pluginQuotaProvider{caller: caller, provider: commandCodeProviderID},
+		"zcode":               pluginProvider{caller},
+		"workbuddy":           pluginProvider{caller},
+		"doubaowork":          pluginProvider{caller},
+		"qoder":               pluginProvider{caller},
+		"trae":                pluginProvider{caller},
+		openCodeGoProviderID:  windowPluginQuotaProvider{caller: caller, provider: openCodeGoProviderID},
+		commandCodeProviderID: windowPluginQuotaProvider{caller: caller, provider: commandCodeProviderID},
 		"xai":                 NewXAIProvider(caller, configs.XAIWeekly, configs.XAIMonthly),
 	})
 }

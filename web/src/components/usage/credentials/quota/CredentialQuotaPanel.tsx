@@ -1,17 +1,20 @@
-import { useEffect, useId, useRef } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { isReducedMotionPreferred, useCredentialFirstReveal } from '../../FirstRevealMotion'
 import { IconInfo } from '@/components/ui/icons'
-import { PortalTooltip, usePortalTooltip } from '@/components/ui/PortalTooltip'
+import { PortalTooltip, usePortalTooltip, useTooltipDismiss } from '@/components/ui/PortalTooltip'
 import quotaCostIcon from '@/assets/icons/quota-cost.svg'
 import quotaTokenIcon from '@/assets/icons/quota-token.svg'
 import styles from './CredentialQuota.module.scss'
 import { capitalize } from '../credentialMetrics'
+import type { UsageQuotaRow } from '@/lib/types'
 import type { CredentialRow, DisplayQuota } from '../credentialViewModels'
-import { ANTIGRAVITY_ARGON_GROUP_KEY, credentialQuotaPanelItems, formatQuotaErrorDisplay, formatQuotaResetDuration, formatQuotaResetLabel, formatQuotaWindowUsageAriaLabel, formatQuotaBillingUsageAriaLabel, formatQuotaBillingUsageText, quotaWindowUsageForMode, type AntigravityQuotaGroupItem } from './quotaPresentation'
+import { overviewQuotaFacts } from './credentialQuotaFacts'
+import { credentialQuotaPanelItems, formatPluginQuotaErrorDisplay, formatQuotaErrorDisplay, formatQuotaResetDuration, formatQuotaResetLabel, formatQuotaWindowUsageAriaLabel, formatQuotaBillingUsageAriaLabel, formatQuotaBillingUsageText, quotaWindowUsageForMode, type AntigravityQuotaGroupItem } from './quotaPresentation'
 
 export type QuotaUsageMode = 'current' | 'estimated'
 
-export function CredentialQuotaPanel({ row, quotaUsageMode, timeZone, variant = 'full', tooltipEnabled = true }: { row: CredentialRow; quotaUsageMode: QuotaUsageMode; timeZone?: string; variant?: 'full' | 'compact'; tooltipEnabled?: boolean }) {
+export function CredentialQuotaPanel({ row, quotaUsageMode, timeZone, variant = 'full', tooltipEnabled = true }: { row: CredentialRow; quotaUsageMode: QuotaUsageMode; timeZone?: string; variant?: 'full' | 'compact' | 'detail'; tooltipEnabled?: boolean }) {
   const { t } = useTranslation()
   const compact = variant === 'compact'
 
@@ -20,7 +23,9 @@ export function CredentialQuotaPanel({ row, quotaUsageMode, timeZone, variant = 
     return <div className={styles.credentialQuotaStateSlot}><div className={styles.credentialQuotaState}>{t('usage_stats.credentials_quota_loading')}</div></div>
   }
   if (row.quotaError) {
-    const errorDisplay = formatQuotaErrorDisplay(row.quotaError)
+    const errorDisplay = row.identity.plugin_quota_supported
+      ? formatPluginQuotaErrorDisplay(row.quotaError, t)
+      : formatQuotaErrorDisplay(row.quotaError)
     return (
       <div className={styles.credentialQuotaStateSlot}>
         <div className={styles.credentialQuotaErrorSummary} title={errorDisplay.title}>
@@ -33,19 +38,55 @@ export function CredentialQuotaPanel({ row, quotaUsageMode, timeZone, variant = 
   if (row.refreshStatus === 'queued' || row.refreshStatus === 'running') {
     return <div className={styles.credentialQuotaStateSlot}><div className={styles.credentialQuotaRefreshStatus}>{t(`usage_stats.credentials_refresh_status_${row.refreshStatus}`)}</div></div>
   }
-  if (row.displayQuotas.length === 0) {
+  const balances = row.quota.filter((item) => item.scope === 'balance')
+  const facts = variant === 'detail' ? balances : overviewQuotaFacts(balances)
+  if (row.displayQuotas.length === 0 && facts.length === 0) {
     return <div className={styles.credentialQuotaStateSlot}><div className={styles.credentialQuotaState}>{t('usage_stats.credentials_quota_unavailable')}</div></div>
   }
 
   const items = credentialQuotaPanelItems(row.displayQuotas)
   return (
     <div className={`${styles.credentialQuotaPanel} ${compact ? styles.credentialQuotaCompact : ''}`.trim()} data-credential-quota-variant={variant}>
-      <div className={styles.credentialQuotaBars}>
+      {items.length > 0 && <div className={styles.credentialQuotaBars}>
         {/* 只有 canonical Antigravity 组提升为共享标题；其它 provider 继续沿用原始扁平 QuotaBar。 */}
         {items.map((item, index) => item.kind === 'group'
           ? <AntigravityQuotaGroup key={item.renderKey} compact={compact} tooltipEnabled={tooltipEnabled} group={item} quotaUsageMode={quotaUsageMode} timeZone={timeZone} />
           : <QuotaBar key={item.quota.key} tooltipEnabled={tooltipEnabled} fullWidth={compact && !item.tooltipAlignRight && items[index + 1]?.kind !== 'quota'} quota={item.quota} quotaUsageMode={quotaUsageMode} timeZone={timeZone} tooltipAlignRight={item.tooltipAlignRight} />)}
-      </div>
+      </div>}
+      {facts.length > 0 && (
+        <dl className={styles.credentialQuotaFacts}>
+          {facts.map((fact) => <QuotaFact key={fact.key} fact={fact} detail={variant === 'detail'} single={facts.length === 1} timeZone={timeZone} />)}
+        </dl>
+      )}
+    </div>
+  )
+}
+
+// 余额和补充信息不进入窗口进度、用量或预估逻辑。分母仅用于展示。
+function QuotaFact({ fact, detail, single, timeZone }: { fact: UsageQuotaRow; detail: boolean; single: boolean; timeZone?: string }) {
+  const { t } = useTranslation()
+  const dedicated = fact.key.match(/^qoder\.dedicated_credits_(\d+)$/)
+  let label = fact.label || t(`usage_stats.credentials_quota_${fact.key.replaceAll('.', '_')}`)
+  if (dedicated && (!detail || fact.label === `Dedicated credits ${dedicated[1]}` || fact.label === `dedicated_credits_${dedicated[1]}`)) {
+    label = t('usage_stats.credentials_quota_qoder_dedicated_number', { number: dedicated[1] })
+  } else if (!detail && fact.key === 'qoder.dedicated_credits') {
+    label = t('usage_stats.credentials_quota_qoder_dedicated_credits')
+  }
+  const amount = fact.remaining?.toLocaleString('en-US', fact.metric === 'usd'
+    ? { minimumFractionDigits: 2, maximumFractionDigits: 2 }
+    : { maximumFractionDigits: 6 })
+  const value = fact.displayLimit && amount ? `${amount} / ${fact.displayLimit}` : amount
+  const time = formatQuotaResetLabel(fact.expiresAt || fact.resetAt || '', timeZone)
+  const title = fact.expiresAt ? t('usage_stats.credentials_expiry_tooltip', { value: time }) : t('usage_stats.credentials_quota_resets_at', { time })
+  if (!detail && single && fact.key.startsWith('doubaowork.card')) {
+    label = t('usage_stats.credentials_quota_doubaowork_card')
+  }
+  return (
+    <div data-quota-fact={fact.key} title={time ? title : undefined}>
+      <dt>{label}</dt>
+      <dd>{fact.key.startsWith('qoder.') && fact.metric !== 'credits'
+        ? `${value} ${fact.metric}`
+        : t(`usage_stats.credentials_quota_value_${fact.metric}`, { value })}</dd>
     </div>
   )
 }
@@ -54,7 +95,7 @@ function AntigravityQuotaGroup({ group, quotaUsageMode, timeZone, compact = fals
   return (
     <div className={styles.credentialQuotaGroupBlock} data-quota-group={group.groupKey}>
       <div className={styles.credentialQuotaGroupHeader}>
-        <QuotaGroupLabel label={group.groupLabel} description={group.groupKey === ANTIGRAVITY_ARGON_GROUP_KEY ? undefined : group.groupDescription} />
+        <QuotaGroupLabel label={group.groupLabel} description={group.groupDescription} />
       </div>
       <div className={styles.credentialQuotaGroupBars}>
         {group.quotas.map((quota, index) => (
@@ -67,6 +108,12 @@ function AntigravityQuotaGroup({ group, quotaUsageMode, timeZone, compact = fals
 
 function QuotaBar({ quota, quotaUsageMode, timeZone, showGroupMetadata = true, tooltipAlignRight = false, tooltipEnabled = true, fullWidth = false }: { quota: DisplayQuota; quotaUsageMode: QuotaUsageMode; timeZone?: string; showGroupMetadata?: boolean; tooltipAlignRight?: boolean; tooltipEnabled?: boolean; fullWidth?: boolean }) {
   const { t } = useTranslation()
+  const { quotaFirstReveal } = useCredentialFirstReveal()
+  const hasBar = !(quota.usageBreakdown?.length && quota.barPercent === null)
+  // 挂载时处于首显窗口的进度条自行锁定并播完动画，避免 680ms 闸门关闭时截断晚到行。
+  const [enterAnimating, setEnterAnimating] = useState(
+    () => quotaFirstReveal && hasBar && !isReducedMotionPreferred(),
+  )
   // 条宽使用剩余额度百分比，颜色跟随剩余风险状态从绿到黄到红。
   const percent = quota.barPercent ?? 0
   const width = `${Math.max(0, Math.min(100, percent))}%`
@@ -92,8 +139,12 @@ function QuotaBar({ quota, quotaUsageMode, timeZone, showGroupMetadata = true, t
           </span>
         )}
       </div>
-      {!(quota.usageBreakdown?.length && quota.barPercent === null) && <div className={styles.credentialQuotaTrack} data-quota-bar="true">
-        <span className={`${styles.credentialQuotaFill} ${styles[`credentialQuotaFill${capitalize(quota.status)}`]}`.trim()} style={{ width }} />
+      {hasBar && <div className={styles.credentialQuotaTrack} data-quota-bar="true">
+        <span
+          className={`${styles.credentialQuotaFill} ${enterAnimating ? styles.credentialQuotaFillEnter : ''} ${styles[`credentialQuotaFill${capitalize(quota.status)}`]}`.trim()}
+          style={{ width }}
+          onAnimationEnd={() => setEnterAnimating(false)}
+        />
       </div>}
       <div className={styles.credentialQuotaMeta}>
         {showGroupMetadata && quota.scope === 'quota_group' && quota.groupLabel && (
@@ -136,24 +187,7 @@ function QuotaResetCountdown({ duration, resetLabel, enabled = true }: { duratio
     if (!enabled) dismiss()
   }, [enabled, dismiss])
 
-  useEffect(() => {
-    if (!enabled || !tooltip) return
-    const closeOutside = (event: PointerEvent) => {
-      if (!anchorRef.current?.contains(event.target as Node)) dismiss()
-    }
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && dismiss()) {
-        event.preventDefault()
-        event.stopPropagation()
-      }
-    }
-    document.addEventListener('pointerdown', closeOutside)
-    document.addEventListener('keydown', closeOnEscape, true)
-    return () => {
-      document.removeEventListener('pointerdown', closeOutside)
-      document.removeEventListener('keydown', closeOnEscape, true)
-    }
-  }, [enabled, tooltip, dismiss])
+  useTooltipDismiss({ open: enabled && tooltip !== null, dismiss, outsidePointer: { anchorRef, capture: false } })
 
   return <>
     <button
@@ -193,24 +227,7 @@ function QuotaUsageBreakdownInfo({ quota, enabled = true }: { quota: DisplayQuot
     if (!enabled) dismiss()
   }, [enabled, dismiss])
 
-  useEffect(() => {
-    if (!enabled || !tooltip) return
-    const closeOutside = (event: PointerEvent) => {
-      if (!anchorRef.current?.contains(event.target as Node)) dismiss()
-    }
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && dismiss()) {
-        event.preventDefault()
-        event.stopPropagation()
-      }
-    }
-    document.addEventListener('pointerdown', closeOutside)
-    document.addEventListener('keydown', closeOnEscape, true)
-    return () => {
-      document.removeEventListener('pointerdown', closeOutside)
-      document.removeEventListener('keydown', closeOnEscape, true)
-    }
-  }, [enabled, tooltip, dismiss])
+  useTooltipDismiss({ open: enabled && tooltip !== null, dismiss, outsidePointer: { anchorRef, capture: false } })
 
   return <>
     <button

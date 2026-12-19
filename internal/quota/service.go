@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"cpa-usage-keeper/internal/cpa/dto/pluginquota"
 	"cpa-usage-keeper/internal/entities"
 	"cpa-usage-keeper/internal/repository"
 
@@ -138,7 +139,6 @@ type CheckResponse struct {
 	Subscription                        *SubscriptionInfo       `json:"subscription,omitempty"`
 	RateLimitResetCreditsAvailableCount *int                    `json:"rateLimitResetCreditsAvailableCount,omitempty"`
 	ClaudeResetGrants                   *ClaudeResetGrantStatus `json:"claudeResetGrants,omitempty"`
-	antigravityHasSeparateArgon         bool
 }
 
 // NewService 构造额度服务；窗口费用读取已存事件金额，不需要价格目录。
@@ -365,30 +365,41 @@ func (s *Service) check(ctx context.Context, request CheckRequest, beforeSubscri
 		}
 		return CheckResponse{}, false, err
 	}
-	// 主动查询只从真实 provider 的账号主窗口提取可信观察；其它窗口不参与历史。
-	if provider := normalizeIdentityType(identity.Type); provider == "codex" || provider == "claude" {
-		observations := BuildMainQuotaObservations(authIndex, providerOutput, time.Now())
-		if len(observations) > 0 && observations[0].Provider != provider {
-			observations = nil
-		}
-		if len(observations) > 0 && !s.tryAppendCodexQuotaHistoryObservations(observations, request.Source) {
-			// history 是 best-effort 统计链路，队列满或 shutdown 不能改变手动/定时/巡检刷新结果。
-			logrus.WithFields(logrus.Fields{
-				"auth_index": authIndex,
-				"source":     refreshSourceLogValue(request.Source),
-			}).Warn("codex quota history active observation append skipped")
+	subscription := NormalizeSubscription(providerOutput)
+	// 主额度响应的时间和原始套餐同时交给身份与周期写入，避免可选查询结束时间影响归属。
+	observedAt := providerOutput.ObservedAt
+	if observedAt.IsZero() {
+		observedAt = time.Now()
+	}
+	provider := normalizeIdentityType(identity.Type)
+	observations := BuildQuotaHistoryObservations(provider, authIndex, providerOutput, observedAt, subscription)
+	switch request.Source {
+	case RefreshSourceManual, RefreshSourceScheduled, RefreshSourceInspection:
+		if subscription != nil && (subscription.Plan != subscriptionField(identity.SubscriptionPlan) ||
+			subscription.TierID != subscriptionField(identity.SubscriptionTierID) ||
+			subscription.TierName != subscriptionField(identity.SubscriptionTierName)) {
+			if err := repository.UpdateUsageIdentitySubscription(ctx, s.db, identity, *subscription, observedAt, observations); err != nil {
+				logrus.WithError(err).WithField("auth_index", authIndex).Warn("quota subscription update skipped")
+			}
 		}
 	}
+	if len(observations) > 0 && !s.tryAppendCodexQuotaHistoryObservations(observations, request.Source, repository.UsageIdentitySubscriptionPlan(identity, provider)) {
+		// history 是 best-effort 统计链路，队列满或 shutdown 不能改变手动/定时/巡检刷新结果。
+		logrus.WithFields(logrus.Fields{
+			"provider":   provider,
+			"auth_index": authIndex,
+			"source":     refreshSourceLogValue(request.Source),
+		}).Warn("codex quota history active observation append skipped")
+	}
 	response := CheckResponse{
-		ID:                          authIndex,
-		Quota:                       NormalizeQuotaRows(providerOutput),
-		Subscription:                NormalizeSubscription(providerOutput),
-		antigravityHasSeparateArgon: antigravitySeparateArgonObserved(providerOutput),
+		ID:           authIndex,
+		Quota:        NormalizeQuotaRows(providerOutput),
+		Subscription: subscription,
 	}
 	if result, ok := providerOutput.Result.(ClaudeResult); ok && result.Usage != nil {
 		response.ClaudeResetGrants = result.Usage.ResetGrants
 	}
-	// 实时结果没有套餐时仅允许回退当前 Identity metadata；现在只有 Codex 具备该来源。
+	// 实时结果没有套餐时回退当前身份保存的套餐。
 	if response.Subscription == nil {
 		response.Subscription = ResolveIdentitySubscription(identity)
 	}
@@ -412,17 +423,25 @@ func (s *Service) check(ctx context.Context, request CheckRequest, beforeSubscri
 	return response, statsAttached, nil
 }
 
-func (s *Service) resolveQuotaHandler(provider string, identityType string) (string, ProviderHandler, bool) {
-	for _, candidate := range resolveQuotaIdentityTypes(provider, identityType) {
+func (s *Service) resolveQuotaHandlerForIdentity(identity entities.UsageIdentity) (string, ProviderHandler, bool) {
+	if supported := PluginQuotaSupported(identity); supported != nil {
+		if !*supported {
+			return "", nil, false
+		}
+		key := normalizeIdentityType(identity.Type)
+		handler, ok := s.registry.Provider(key)
+		return key, handler, ok
+	}
+	for _, candidate := range resolveQuotaIdentityTypes(identity.Provider, identity.Type) {
+		// provider 别名不能将一个非插件凭证送入插件接口。
+		if pluginquota.ID(candidate) != "" {
+			continue
+		}
 		if handler, ok := s.registry.Provider(candidate); ok {
 			return candidate, handler, true
 		}
 	}
 	return "", nil, false
-}
-
-func (s *Service) resolveQuotaHandlerForIdentity(identity entities.UsageIdentity) (string, ProviderHandler, bool) {
-	return s.resolveQuotaHandler(identity.Provider, identity.Type)
 }
 
 func resolveQuotaIdentityTypes(provider string, identityType string) []string {

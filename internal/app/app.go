@@ -18,6 +18,7 @@ import (
 	"cpa-usage-keeper/internal/poller"
 	"cpa-usage-keeper/internal/pricing"
 	"cpa-usage-keeper/internal/quota"
+	"cpa-usage-keeper/internal/ranking"
 	"cpa-usage-keeper/internal/releasecheck"
 	"cpa-usage-keeper/internal/repository"
 	"cpa-usage-keeper/internal/service"
@@ -69,6 +70,7 @@ type App struct {
 	RedisProcess Runner
 	// CPAErrors 是完全独立的 best-effort errors 订阅；停止或失败不影响 Usage 与 HTTP。
 	CPAErrors Runner
+	Ranking   Runner
 	// UsageAggregation 是唯一串行调度三类派生聚合事务的后台 runner。
 	UsageAggregation  Runner
 	PluginAPIKeys     Runner
@@ -162,6 +164,7 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 		PricingCatalog:        pricingCatalog,
 		UsageRawRetentionDays: cfg.UsageRawRetentionDays,
 		CredentialMetadata:    credentialMetadata,
+		OnCredentialsSynced:   quotaService.ReconcilePluginQuotas,
 		// usage_events 事务提交后通过这个缓存做非阻塞增量追加，供 Overview realtime 和右边界补偿复用。
 		RecentUsageEvents: recentUsageCache,
 		// usage 与 metadata 提交后只唤醒单 writer runner，不在前台链路执行派生聚合。
@@ -247,8 +250,15 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 	}
 	authHandler := api.NewAuthHandler(authConfig, sessionManager)
 
+	var rankingProvider api.RankingProvider
+	var rankingRunner Runner
+	if cfg.RankingEnabled {
+		svc := ranking.NewService(db, cpaClient, ranking.Options{})
+		rankingProvider, rankingRunner = svc, svc
+	}
 	ready := &App{
-		Config: &cfg,
+		Ranking: rankingRunner,
+		Config:  &cfg,
 		// 对外保留单一 DB 入口，现有服务和后台任务不需要感知物理池。
 		DB: db,
 		// ReadDB 只负责文件 reader 的状态和关闭；内存库与 DB 相同，关闭时只处理一次。
@@ -279,13 +289,16 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 			authHandler,
 			cfg.AppBasePath,
 			api.OptionalProviders{
+				Ranking:                rankingProvider,
 				UsageIdentity:          usageIdentityService,
 				CostReadGate:           costReadGate,
 				UsageEventsLive:        usageEventsLive,
 				UsageEventsLiveContext: lifecycleCtx,
+				UsageEventImport:       service.NewUsageEventImportService(syncService),
 				ErrorEvents:            errorEventService,
 				Quota:                  quotaService,
 				CPAAPIKeys:             cpaAPIKeyService,
+				HideAPIKeyPlaintext:    cfg.HideAPIKeyPlaintext,
 				Credentials:            credentialsManagementService,
 				// 凭证与 AI 供应商共用一个 service，路由层按类型分发。
 				CredentialStatus:   credentialStatusService,
@@ -293,6 +306,7 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 				RequestLogs:        requestLogService,
 				Models:             cpaClient,
 				Status: api.StatusRouteConfig{
+					RankingEnabled:             cfg.RankingEnabled,
 					CPAPublicURL:               cfg.CPAPublicURL,
 					CPARequestLogAccessEnabled: cfg.CPARequestLogAccessEnabled,
 				},
@@ -306,6 +320,7 @@ func buildReadyApp(cfg config.Config, db, readDB *gorm.DB, logCloser io.Closer, 
 // appAuthConfig 让启动外壳和完整路由使用同一 BasePath、TLS 页面祖先及认证约束。
 func appAuthConfig(cfg config.Config) api.AuthConfig {
 	return api.AuthConfig{
+		RankingEnabled:       cfg.RankingEnabled,
 		Enabled:              cfg.AuthEnabled,
 		LoginPassword:        cfg.LoginPassword,
 		SessionTTL:           cfg.AuthSessionTTL,
@@ -430,6 +445,13 @@ func (a *App) startReadyBackgroundTasks(ctx context.Context) {
 			// runner 错误只终止该后台任务，不影响 HTTP 或已提交 usage 数据。
 			if err := a.UsageAggregation.Run(ctx); err != nil {
 				logrus.Errorf("usage aggregation stopped: %v", err)
+			}
+		})
+	}
+	if a.Ranking != nil {
+		a.startBackgroundTask(func() {
+			if err := a.Ranking.Run(ctx); err != nil {
+				logrus.WithError(err).Error("ranking worker stopped")
 			}
 		})
 	}

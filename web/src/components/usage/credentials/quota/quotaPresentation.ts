@@ -5,8 +5,7 @@ type QuotaErrorDisplay = { code?: string; message: string; title: string }
 type QuotaErrorDetails = { code?: string; message?: string }
 const QUOTA_ERROR_MESSAGE_MAX_LENGTH = 96
 const QUOTA_ERROR_PARSE_MAX_DEPTH = 10
-export const ANTIGRAVITY_ARGON_GROUP_KEY = 'antigravity-gemini-4-argon'
-const ANTIGRAVITY_QUOTA_GROUP_KEYS = new Set(['antigravity-gemini-models', 'antigravity-claude-and-gpt-models', ANTIGRAVITY_ARGON_GROUP_KEY])
+const ANTIGRAVITY_QUOTA_GROUP_KEYS = new Set(['antigravity-gemini-models', 'antigravity-claude-and-gpt-models'])
 
 type CredentialQuotaPanelItem =
   | { kind: 'quota'; quota: DisplayQuota; tooltipAlignRight: boolean }
@@ -53,6 +52,25 @@ export function credentialQuotaPanelItems(quotas: DisplayQuota[]): CredentialQuo
     items.push(group)
   }
   return items
+}
+
+// 插件错误只识别 Keeper 的固定提示；未知响应、嵌套 JSON 和悬停标题都不能透传原文。
+const pluginErrorKeys = new Map([
+  ['CPA management authentication failed', 'credentials_quota_management_auth'],
+  ['CPA management access temporarily restricted', 'credentials_quota_management_restricted'],
+  ['CPA remote management disabled', 'credentials_quota_management_disabled'],
+  ['CPA management key not configured', 'credentials_quota_management_unconfigured'],
+  ['CPA credential not found', 'credentials_refresh_error_not_found'],
+  ['CPA quota plugin unavailable', 'credentials_quota_plugin_unavailable'],
+  ['Incomplete credential', 'credentials_quota_incomplete_credential'],
+  ['Credential sign-in expired', 'credentials_quota_expired_credential'],
+])
+
+export function formatPluginQuotaErrorDisplay(error: string, t: Translate): QuotaErrorDisplay {
+  const { code, message } = splitHTTPStatus(error)
+  const key = pluginErrorKeys.get(message) ?? 'credentials_refresh_error_failed'
+  const text = t(`usage_stats.${key}`)
+  return { code, message: text, title: text }
 }
 
 export function formatQuotaErrorDisplay(error: string | undefined): QuotaErrorDisplay {

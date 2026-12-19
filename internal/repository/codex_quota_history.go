@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,9 +22,6 @@ const (
 	codexQuotaHistoryWriteBatchSize = 32
 	// 所有上游重置时间统一使用固定两分钟容差，避免直接时刻的秒级漂移拆分周期。
 	codexQuotaResetTolerance = 120 * time.Second
-	codexQuotaProvider       = "codex"
-	codexPrimaryQuotaKey     = "rate_limit.primary_window"
-	codexSecondaryQuotaKey   = "rate_limit.secondary_window"
 )
 
 // WriteCodexMainQuotaObservations 把 Codex/Claude 主窗口 observation 规范化后写入通用额度历史父子表。
@@ -146,6 +144,12 @@ func normalizeCodexMainQuotaObservation(observation repositorydto.CodexMainQuota
 		return observation, fmt.Errorf("quota key does not match provider and role")
 	}
 	observation.QuotaKey = quotaKey
+	if slices.Contains(subscriptionQuotaProviders, observation.Provider) {
+		observation.SubscriptionPlan = subscriptionPlanKey(observation.Provider, observation.SubscriptionPlan)
+	} else {
+		observation.SubscriptionPlan = ""
+		observation.SubscriptionPlanMixed = false
+	}
 	if observation.WindowSeconds <= 0 {
 		return observation, fmt.Errorf("window seconds must be positive")
 	}
@@ -209,7 +213,26 @@ func applyCodexMainQuotaObservation(tx *gorm.DB, observation repositorydto.Codex
 	created := false
 	reusedEarlierCycle := false
 	if !found {
+		// 非 Header 的 0% 已用主动刷新仅在同批真实 Header 证明新周期已启动、且不存在未到期的同窗口时长周期时才允许建周期。
+		if observation.NonHeaderZeroUsage && (!observation.HeaderStarted || (latestFound && latestCycle.WindowSeconds == observation.WindowSeconds && latestCycle.ResetAt.After(observation.FirstObservedAt))) {
+			return nil
+		}
 		cycle = newQuotaCycle(observation, quotaKey)
+		plan := observation.SubscriptionPlan
+		// 三个订阅估值渠道已经在采集或批量身份校验时取值。其余渠道保留原来的快照行为。
+		if !slices.Contains(subscriptionQuotaProviders, observation.Provider) {
+			var identity entities.UsageIdentity
+			if err := tx.Select("subscription_plan, plan_type").
+				Where("auth_type = ? AND identity = ? AND LOWER(TRIM(type)) = ? AND is_deleted = ?", entities.UsageIdentityAuthTypeCredential, observation.AuthIndex, observation.Provider, false).
+				Limit(1).Find(&identity).Error; err != nil {
+				return fmt.Errorf("read quota cycle subscription: %w", err)
+			}
+			plan = UsageIdentitySubscriptionPlan(identity, observation.Provider)
+		}
+		if plan != "" {
+			cycle.SubscriptionPlan = &plan
+		}
+		cycle.SubscriptionPlanMixed = observation.SubscriptionPlanMixed
 		if err := tx.Create(&cycle).Error; err != nil {
 			return fmt.Errorf("create quota cycle: %w", err)
 		}
@@ -221,6 +244,14 @@ func applyCodexMainQuotaObservation(tx *gorm.DB, observation repositorydto.Codex
 		// 旧 observation 不能只凭可信来源身份反向校准已经推进的当前周期。
 		if observation.LastObservedAt.Before(cycle.LastObservedAt) {
 			return nil
+		}
+		// 套餐只影响估值资格。保留首个快照和原始百分比，不把未知历史补成当前套餐。
+		if !cycle.SubscriptionPlanMixed && (observation.SubscriptionPlanMixed ||
+			(cycle.SubscriptionPlan != nil && observation.SubscriptionPlan != "" &&
+				subscriptionPlanKey(cycle.Provider, *cycle.SubscriptionPlan) != observation.SubscriptionPlan)) {
+			if err := tx.Model(&cycle).Update("subscription_plan_mixed", true).Error; err != nil {
+				return fmt.Errorf("mark mixed quota cycle: %w", err)
+			}
 		}
 		reusedEarlierCycle = latestFound && cycle.ID != latestCycle.ID
 		if err := upgradeQuotaCycleBoundary(tx, &cycle, observation); err != nil {
@@ -461,8 +492,8 @@ func newQuotaPercentSegment(cycleID int64, observation repositorydto.CodexMainQu
 }
 
 func upgradeQuotaCycleBoundary(tx *gorm.DB, cycle *entities.QuotaCycle, observation repositorydto.CodexMainQuotaObservation) error {
-	// 可信来源可替换任意 Header 边界；普通 Header 只允许把 relative 首次升级为 absolute。
-	trustedCalibration := observation.Authoritative &&
+	// 可信来源可替换已有边界（0% 已用主动刷新不平移已有 absolute 边界）；普通 Header 与 0% 刷新仍允许把 relative 首次升级为 absolute。
+	trustedCalibration := observation.Authoritative && !observation.NonHeaderZeroUsage &&
 		(cycle.ResetAtSource != entities.QuotaResetAtSource(observation.ResetAtSource) || !cycle.ResetAt.Equal(observation.ResetAt))
 	directUpgrade := cycle.ResetAtSource == entities.QuotaResetAtSourceRelative && observation.ResetAtSource == string(entities.QuotaResetAtSourceAbsolute)
 	if !trustedCalibration && !directUpgrade {
@@ -543,15 +574,4 @@ func updateQuotaCycleObservedTimes(tx *gorm.DB, cycle entities.QuotaCycle, obser
 		return fmt.Errorf("update quota cycle observed times: %w", err)
 	}
 	return nil
-}
-
-func codexQuotaKey(role string) (string, bool) {
-	switch role {
-	case string(entities.CodexQuotaWindowRolePrimary):
-		return codexPrimaryQuotaKey, true
-	case string(entities.CodexQuotaWindowRoleSecondary):
-		return codexSecondaryQuotaKey, true
-	default:
-		return "", false
-	}
 }

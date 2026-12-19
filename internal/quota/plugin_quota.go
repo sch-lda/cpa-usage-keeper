@@ -14,23 +14,23 @@ const (
 	commandCodeProviderID = "commandcode"
 )
 
-type pluginQuotaReader interface {
-	FetchPluginQuota(context.Context, string) (response.PluginQuota, int, error)
+type windowPluginQuotaReader interface {
+	FetchWindowPluginQuota(context.Context, string) (response.PluginQuota, int, error)
 }
 
-type pluginQuotaProvider struct {
+type windowPluginQuotaProvider struct {
 	caller   ManagementClient
 	provider string
 }
 
-type pluginQuotaRows []QuotaRow
+type windowPluginQuotaRows []QuotaRow
 
-func (p pluginQuotaProvider) Check(ctx context.Context, input ProviderInput) (ProviderOutput, error) {
-	reader, ok := p.caller.(pluginQuotaReader)
+func (p windowPluginQuotaProvider) Check(ctx context.Context, input ProviderInput) (ProviderOutput, error) {
+	reader, ok := p.caller.(windowPluginQuotaReader)
 	if !ok {
 		return ProviderOutput{}, fmt.Errorf("CPA plugin quota reader is unavailable")
 	}
-	quota, statusCode, err := reader.FetchPluginQuota(ctx, input.Identity.Identity)
+	quota, statusCode, err := reader.FetchWindowPluginQuota(ctx, input.Identity.Identity)
 	if err != nil {
 		if statusCode >= http.StatusBadRequest {
 			return ProviderOutput{}, ProviderHTTPError{StatusCode: statusCode}
@@ -47,7 +47,7 @@ func (p pluginQuotaProvider) Check(ctx context.Context, input ProviderInput) (Pr
 		}
 	}
 	keyPrefix := strings.ReplaceAll(p.provider, "-", "_")
-	rows := make(pluginQuotaRows, 0, 3)
+	rows := make(windowPluginQuotaRows, 0, 3)
 	for _, window := range []struct {
 		name, label string
 		period      QuotaWindow

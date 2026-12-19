@@ -501,9 +501,9 @@ func (c *Client) CallManagementAPI(ctx context.Context, request apicall.Request)
 	return result, nil
 }
 
-func (c *Client) FetchPluginQuota(ctx context.Context, authIndex string) (response.PluginQuota, int, error) {
+func (c *Client) FetchWindowPluginQuota(ctx context.Context, authIndex string) (response.PluginQuota, int, error) {
 	var result response.PluginQuota
-	statusCode, _, err := c.doManagementJSONPostRequest(ctx, cpaManagementPluginQuotaEndpoint, struct {
+	statusCode, _, err := c.doManagementJSONPostRequest(ctx, cpaManagementWindowPluginQuotaEndpoint, struct {
 		AuthIndex string `json:"auth_index"`
 	}{AuthIndex: authIndex}, &result, "plugin quota")
 	return result, statusCode, err
