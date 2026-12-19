@@ -3,7 +3,10 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      # 上游发版线：v0.x / v1.x / v2.0.x–v2.2.x。fork 版本（如 v2.2.4）走 dev-binaries.yml，不进这里。
+      - 'v0.[0-9]+.[0-9]+'
+      - 'v1.[0-9]+.[0-9]+'
+      - 'v2.[0-2].[0-9]+'
 
 permissions:
   contents: read

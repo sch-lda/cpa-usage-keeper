@@ -7,6 +7,9 @@ on:
         description: 'Optional dev release suffix. With no suffix, main publishes to dev and other branches to dev-<branch>.'
         required: false
         type: string
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
 
 concurrency:
   group: cpa-usage-keeper-dev-release
@@ -19,14 +22,26 @@ jobs:
   binary-dev-linux:
     runs-on: ubuntu-24.04
     steps:
-      - name: Resolve dev release tag
+      - name: Resolve release tag
         id: release
         env:
           INPUT_NAME: ${{ inputs.specific_name }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
+          if [[ "$EVENT_NAME" == push ]]; then
+            if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "Version-tag publishing requires a vMAJOR.MINOR.PATCH tag: $GITHUB_REF_NAME" >&2
+              exit 1
+            fi
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "is_version_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           if [[ "$GITHUB_REF" != refs/heads/* ]]; then
-            echo "Manual dev publishing requires a branch: $GITHUB_REF" >&2
+            echo "Manual publishing requires a branch: $GITHUB_REF" >&2
             exit 1
           fi
 
@@ -41,6 +56,8 @@ jobs:
             tag="dev-$suffix"
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+          echo "is_version_release=false" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -79,13 +96,19 @@ jobs:
           CGO_ENABLED: '1'
           CC: gcc
           CGO_CFLAGS: '-O2 -g -march=x86-64 -mtune=generic'
+          VERSION: ${{ steps.release.outputs.version }}
+          IS_VERSION_RELEASE: ${{ steps.release.outputs.is_version_release }}
         run: |
           set -euo pipefail
-          package_name=cpa-usage-keeper_linux_amd64
+          if [[ "$IS_VERSION_RELEASE" == "true" ]]; then
+            package_name="cpa-usage-keeper_${VERSION}_linux_amd64"
+          else
+            package_name=cpa-usage-keeper_linux_amd64
+          fi
           package_dir="dist/$package_name"
           mkdir -p "$package_dir/data"
 
-          go build -trimpath -ldflags="-s -w" -o "$package_dir/cpa-usage-keeper" ./cmd/server/main.go
+          go build -trimpath -ldflags="-s -w -X cpa-usage-keeper/internal/version.Version=${VERSION}" -o "$package_dir/cpa-usage-keeper" ./cmd/server/main.go
           elf_notes=$(readelf -n "$package_dir/cpa-usage-keeper")
           if grep -Eq 'x86 ISA needed:.*x86-64-v[234]' <<< "$elf_notes"; then
             echo 'The Linux amd64 binary requires a newer x86-64 ISA than baseline.' >&2
@@ -99,30 +122,50 @@ jobs:
           zip -qr "$package_name.zip" "$package_name"
           sha256sum "$package_name.zip" > checksums.txt
 
-      - name: Publish GitHub prerelease
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.release.outputs.version }}
+          IS_VERSION_RELEASE: ${{ steps.release.outputs.is_version_release }}
         run: |
           set -euo pipefail
-          title="Development build ($RELEASE_TAG)"
-          notes=$(printf 'Linux amd64 build from %s at %s.\n\n[Build run](%s/%s/actions/runs/%s)\n' \
-            "$GITHUB_REF_NAME" "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
-          assets=(dist/cpa-usage-keeper_linux_amd64.zip dist/checksums.txt)
+          if [[ "$IS_VERSION_RELEASE" == "true" ]]; then
+            asset_name="cpa-usage-keeper_${VERSION}_linux_amd64.zip"
+            title="cpa-usage-keeper $VERSION"
+            notes=$(printf 'Linux amd64 build of %s (fork of Willxup/cpa-usage-keeper, synced with upstream).\n\nIncludes upstream ranking/sessions/quota-history updates plus fork additions: OpenCode Go and CommandCode quota via CPA (%s).\n\n[Build run](%s/%s/actions/runs/%s)\n' \
+              "$VERSION" "/v0/management/quota/fetch" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+            prerelease_flag=""
+            latest_flag="--latest"
+          else
+            asset_name=cpa-usage-keeper_linux_amd64.zip
+            title="Development build ($RELEASE_TAG)"
+            notes=$(printf 'Linux amd64 build from %s at %s.\n\n[Build run](%s/%s/actions/runs/%s)\n' \
+              "$GITHUB_REF_NAME" "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+            prerelease_flag="--prerelease"
+            latest_flag="--latest=false"
+          fi
+          assets=(dist/"$asset_name" dist/checksums.txt)
 
-          if prerelease=$(gh release view "$RELEASE_TAG" --json isPrerelease --jq .isPrerelease); then
-            if [[ "$prerelease" != true ]]; then
-              echo "Refusing to replace a non-development release: $RELEASE_TAG" >&2
-              exit 1
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            if [[ "$IS_VERSION_RELEASE" != "true" ]]; then
+              if prerelease=$(gh release view "$RELEASE_TAG" --json isPrerelease --jq .isPrerelease) && [[ "$prerelease" != true ]]; then
+                echo "Refusing to replace a non-development release: $RELEASE_TAG" >&2
+                exit 1
+              fi
             fi
             gh release upload "$RELEASE_TAG" --clobber "${assets[@]}"
-            gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$RELEASE_TAG" \
-              -f sha="$GITHUB_SHA" -F force=true --silent
-            gh release edit "$RELEASE_TAG" --title "$title" --notes "$notes" --prerelease --latest=false
+            if [[ "$IS_VERSION_RELEASE" != "true" ]]; then
+              gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$RELEASE_TAG" \
+                -f sha="$GITHUB_SHA" -F force=true --silent
+            fi
+            # shellcheck disable=SC2086
+            gh release edit "$RELEASE_TAG" --title "$title" --notes "$notes" $prerelease_flag $latest_flag
           else
+            # shellcheck disable=SC2086
             gh release create "$RELEASE_TAG" "${assets[@]}" --target "$GITHUB_SHA" \
-              --title "$title" --notes "$notes" --prerelease --latest=false
+              --title "$title" --notes "$notes" $prerelease_flag $latest_flag
           fi
 
-          printf '[Download Linux amd64 ZIP](%s/%s/releases/download/%s/cpa-usage-keeper_linux_amd64.zip)\n' \
-            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
+          printf '[Download Linux amd64 ZIP](%s/%s/releases/download/%s/%s)\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$asset_name" >> "$GITHUB_STEP_SUMMARY"
